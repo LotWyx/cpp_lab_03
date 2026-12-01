@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <concepts>
 #include <cstdint>
 #include <iterator>
 #include <stdexcept>
@@ -10,6 +11,45 @@
 #include <utility>
 
 using lab::Vector;
+
+namespace {
+
+struct AllocStats {
+    int allocations = 0;
+    std::size_t live = 0;
+};
+
+template <typename T>
+struct CountingAllocator {
+    using value_type = T;
+
+    AllocStats* stats;
+
+    explicit CountingAllocator(AllocStats* s) noexcept : stats(s) {}
+
+    template <typename U>
+    CountingAllocator(const CountingAllocator<U>& other) noexcept : stats(other.stats) {}
+
+    T* allocate(std::size_t n)
+    {
+        ++stats->allocations;
+        stats->live += n;
+        return std::allocator<T>{}.allocate(n);
+    }
+
+    void deallocate(T* p, std::size_t n) noexcept
+    {
+        stats->live -= n;
+        std::allocator<T>{}.deallocate(p, n);
+    }
+
+    friend bool operator==(const CountingAllocator& a, const CountingAllocator& b) noexcept
+    {
+        return a.stats == b.stats;
+    }
+};
+
+}
 
 TEST(Concept, AcceptsOnlyNumericTypes)
 {
@@ -26,6 +66,17 @@ TEST(Concept, AcceptsOnlyNumericTypes)
     static_assert(!lab::Numeric<char16_t>);
     static_assert(!lab::Numeric<char32_t>);
     static_assert(!lab::Numeric<std::string>);
+
+    struct NonCopyable {
+        NonCopyable() = default;
+        NonCopyable(const NonCopyable&) = delete;
+        NonCopyable& operator=(const NonCopyable&) = delete;
+    };
+    static_assert(std::copyable<int>);
+    static_assert(std::copyable<double>);
+    static_assert(!std::copyable<NonCopyable>);
+    static_assert(!lab::Numeric<NonCopyable>);
+    static_assert(!lab::Numeric<const int>);
 
     auto can_instantiate = []<typename T>() { return requires { typename Vector<T>; }; };
     EXPECT_TRUE(can_instantiate.template operator()<int>());
@@ -61,6 +112,24 @@ TEST(Vector, PushBackPopBackAndClear)
     EXPECT_TRUE(v.empty());
     EXPECT_EQ(v.capacity(), 128u);
     EXPECT_THROW(v.pop_back(), std::out_of_range);
+
+    AllocStats stats;
+    {
+        Vector<int, CountingAllocator<int>> counted(CountingAllocator<int>{&stats});
+        for (int i = 0; i < 100; ++i) {
+            counted.push_back(i);
+        }
+        EXPECT_EQ(stats.allocations, 8);
+        EXPECT_EQ(stats.live, 128u);
+
+        Vector<int, CountingAllocator<int>> copy(counted);
+        EXPECT_EQ(copy.get_allocator(), counted.get_allocator());
+        EXPECT_EQ(stats.live, 228u);
+
+        Vector<int, CountingAllocator<int>> moved(std::move(copy));
+        EXPECT_EQ(stats.live, 228u);
+    }
+    EXPECT_EQ(stats.live, 0u);
 }
 
 TEST(Vector, CopyAndMove)
